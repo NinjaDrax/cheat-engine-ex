@@ -1,21 +1,28 @@
--- My Resources v0.1 - offline Unity games only (Mono and IL2CPP)
+-- My Resources v0.2 - offline games: Unity (Mono/IL2CPP) and Unreal 4/5
+-- Unreal support needs Cheat Engine 7.7+ (uses its built-in Unreal scanner)
 
-local KEYWORDS = {}
-for w in ([[gold money coin cash gem diamond crystal credit currency wood stone
-iron ore food ammo xp exp experience energy mana token ticket silver
-resource scrap fuel point]]):gmatch('%S+') do KEYWORDS[w] = true end
+local function set(s)
+  local t = {}
+  for w in s:gmatch('%S+') do t[w] = true end
+  return t
+end
 
-local GENERIC, GOOD, BAD = {}, {}, {}
-for w in ('amount value count quantity balance current total'):gmatch('%S+') do GENERIC[w] = true end
-for w in ('player save inventory wallet currency resource bank stat state data manager profile'):gmatch('%S+') do GOOD[w] = true end
-for w in ('cost price max min reward required drop chance icon text id index color speed time ui'):gmatch('%S+') do BAD[w] = true end
+local KEYWORDS = set([[gold money coin cash gem diamond crystal credit currency
+wood log plank lumber stone iron ore food ammo xp exp experience energy stamina
+mana token ticket silver resource scrap fuel point dollar buck]])
+local GENERIC = set('amount value count quantity balance current total')
+local GOOD = set('player save inventory wallet currency resource bank stat state data manager profile game')
+local BAD = set('cost price max min reward required drop chance icon text id index color speed time ui widget')
+local UE_NOISE = set('point resource token') -- too common inside Unreal itself
 
 local SKIP_IMAGES = {'mscorlib','system','unity','mono.','netstandard',
   'newtonsoft','dotween','microsoft'}
 local ANTICHEAT = {'easyanticheat','beclient','battleye','vgk','eossdk-anticheat'}
+local UNITY_MODULES = set('unityplayer.dll gameassembly.dll mono.dll mono-2.0-bdwgc.dll mono-2.0-sgen.dll')
 local MAX_CLASSES, MAX_INSTANCES, MAX_ROWS = 60, 5, 300
+local UE_MAX_INSTANCES, UE_CHUNK = 20, 65536
 
--- Number types: read, write, isFloat, min, max
+-- Number types: name, read, write, isFloat, min, max
 local TYPES = {
   [0x05] = {'byte',   function(a) return readBytes(a, 1) end, function(a,v) return writeBytes(a, v) end, false, 0, 255},
   [0x06] = {'int16',  function(a) return readSmallInteger(a, true) end, writeSmallInteger, false, -32768, 32767},
@@ -27,6 +34,13 @@ local TYPES = {
   [0x0c] = {'float',  function(a) return readFloat(a) end, writeFloat, true},
   [0x0d] = {'double', function(a) return readDouble(a) end, writeDouble, true},
 }
+
+local UE_TYPES = {
+  ByteProperty = 0x05, Int16Property = 0x06, UInt16Property = 0x07,
+  IntProperty = 0x08, UInt32Property = 0x09, Int64Property = 0x0a,
+  UInt64Property = 0x0b, FloatProperty = 0x0c, DoubleProperty = 0x0d,
+}
+local UE_LISTS = {ArrayProperty = true, MapProperty = true, SetProperty = true}
 
 local ui, rows = nil, {}
 local pid, scanning, stopScan, tick = 0, false, false, 0
@@ -40,10 +54,8 @@ local function toNumber(s)
   return tonumber((tostring(s or ''):gsub('[,%s]', '')))
 end
 
--- "<PlayerGold>k__BackingField" -> "PlayerGold"
 local function cleanName(n) return n:match('^<(.-)>') or n end
 
--- "currentGoldAmount" -> {current, gold, amount}
 local function words(name)
   local s = cleanName(name)
   s = s:gsub('(%l)(%u)', '%1 %2')
@@ -57,22 +69,24 @@ local function words(name)
   return t
 end
 
-local function hasAny(list, set)
-  for _, w in ipairs(list) do if set[w] then return true end end
+local function hasAny(list, wanted, ignore)
+  for _, w in ipairs(list) do
+    if wanted[w] and not (ignore and ignore[w]) then return true end
+  end
   return false
 end
 
-local function scoreField(class, field, extra)
+local function scoreField(class, field, extra, ignore)
   local fw, cw = words(field), words(class)
   local score
-  if hasAny(fw, KEYWORDS) then score = 10
-  elseif hasAny(fw, GENERIC) and hasAny(cw, KEYWORDS) then score = 8 end
+  if hasAny(fw, KEYWORDS, ignore) then score = 10
+  elseif hasAny(fw, GENERIC) and hasAny(cw, KEYWORDS, ignore) then score = 8 end
   for _, e in ipairs(extra) do
     if field:lower():find(e, 1, true) then score = 20 end
   end
   if not score then return nil end
   if hasAny(cw, GOOD) then score = score + 5 end
-  if hasAny(fw, BAD) then score = score - 6 end
+  if hasAny(fw, BAD) or hasAny(cw, {widget = true}) then score = score - 6 end
   return score
 end
 
@@ -80,9 +94,16 @@ local function keyOf(ns, class, field)
   return (ns or '') .. '\t' .. class .. '\t' .. field
 end
 
+local function matches(r, v, n)
+  return v == n or (TYPES[r.mt][4] and math.abs(v - n) < 1)
+end
+
 local function rowAlive(r)
   if getOpenedProcessID() ~= pid then return false end
-  if r.obj then return readPointer(r.obj) == r.header end
+  if r.obj then
+    if r.header == nil or readPointer(r.obj) ~= r.header then return false end
+    if r.nameAt and readQword(r.nameAt) ~= r.nameId then return false end
+  end
   return true
 end
 
@@ -116,14 +137,25 @@ local function rebuild()
   end
 end
 
-local function antiCheatFound()
-  for _, m in ipairs(enumModules() or {}) do
-    local n = (m.Name or ''):lower()
-    for _, a in ipairs(ANTICHEAT) do
-      if n:find(a, 1, true) then return m.Name end
-    end
+-- Sort, prefer rows equal to the typed number, and limit the list
+local function finish(list)
+  local want = toNumber(ui.number.Text)
+  for i, r in ipairs(list) do
+    local v = readRow(r)
+    if want and v and matches(r, v, want) then r.score = r.score + 30 end
+    if v and v ~= 0 then r.score = r.score + 1 end
+    r.order = i
   end
+  table.sort(list, function(a, b)
+    if a.score ~= b.score then return a.score > b.score end
+    return a.order < b.order
+  end)
+  local out = {}
+  for i = 1, math.min(#list, MAX_ROWS) do out[i] = list[i] end
+  return out
 end
+
+---------------------------------------------------------------- UNITY
 
 local function skipImage(name)
   name = name:lower()
@@ -133,14 +165,10 @@ local function skipImage(name)
   return false
 end
 
--- Step 1: find classes with promising field names
-local function findCandidates(extra, profile)
-  local found = {}
-  local wantedClass = {}
+local function unityCandidates(extra, profile)
+  local found, wantedClass = {}, {}
   if profile then
-    for k in pairs(profile) do
-      wantedClass[k:match('^(.*\t.*)\t') or ''] = true
-    end
+    for k in pairs(profile) do wantedClass[k:match('^(.*\t.*)\t') or ''] = true end
   end
   for _, asm in ipairs(mono_enumAssemblies() or {}) do
     local image = mono_getImageFromAssembly(asm)
@@ -179,8 +207,11 @@ local function findCandidates(extra, profile)
   return found
 end
 
--- Step 2: find where those values live in memory
-local function resolve(cands)
+local function scanUnity(extra, profile)
+  status('Connecting to Unity...')
+  local base = LaunchMonoDataCollector()
+  if not base or base == 0 then status('Could not connect to Unity.') return end
+  local cands = unityCandidates(extra, profile)
   table.sort(cands, function(a, b) return a.best > b.best end)
   local out, noStatic = {}, 0
   local domains = mono_enumDomains() or {}
@@ -194,7 +225,7 @@ local function resolve(cands)
   end
 
   for i = 1, n do
-    if stopScan or not monopipe or #out >= MAX_ROWS then break end
+    if stopScan or not monopipe or #out >= 3000 then break end
     local c = cands[i]
     status(string.format('Finding values %d/%d: %s', i, n, c.name))
     pcall(function()
@@ -203,10 +234,10 @@ local function resolve(cands)
         if h.f.isStatic then hasStatic = true else hasNormal = true end
       end
       if hasStatic then
-        local base = mono_class_getStaticFieldAddress(domains[1] or 0, c.id)
+        local sbase = mono_class_getStaticFieldAddress(domains[1] or 0, c.id)
         for _, h in ipairs(c.hits) do
           if h.f.isStatic then
-            if base and base ~= 0 then add(c, h, base + h.f.offset, nil, ' (static)')
+            if sbase and sbase ~= 0 then add(c, h, sbase + h.f.offset, nil, ' (static)')
             else noStatic = noStatic + 1 end
           end
         end
@@ -223,37 +254,263 @@ local function resolve(cands)
       end
     end)
   end
-  table.sort(out, function(a, b) return a.score > b.score end)
-  return out, noStatic
+  rows = finish(out)
+  rebuild()
+  status(string.format('Unity: %d values from %d matching classes. %d static values unreadable.%s',
+    #rows, #cands, noStatic, stopScan and ' Stopped early.' or ''))
 end
+
+---------------------------------------------------------------- UNREAL
+
+local function unrealReady()
+  local u = UEngine
+  return u and u.processid == getOpenedProcessID() and u.ObjectArray
+    and u.IndexToName and u.UObject and u.UObject.Name and u.UObject.Class
+    and u.UClass and u.UClass.SuperStruct and u.UClass.PropertyLink
+    and u.FProperty and u.FProperty.Name and u.FProperty.Class
+    and u.FProperty.Offset and u.FProperty.PropertyLinkNext
+    and u.FFieldClass and u.FFieldClass.Name and true or false
+end
+
+-- How many of the first 200 entries look like real Unreal objects?
+local function countObjects(first, size)
+  local n = 0
+  pcall(function()
+    for i = 0, 199 do
+      local o = readPointer(first + i * size)
+      if o == nil then break end
+      if o ~= 0 and UObject_getName(o) then n = n + 1 end
+    end
+  end)
+  return n
+end
+
+-- Work out how this game stores its object list
+local function findObjectTable()
+  local A, sizes, seen = UEngine.ObjectArray, {}, {}
+  for _, s in ipairs({UEngine.ObjectArrayEntryStructSize or 0x18, 0x18, 0x10, 0x20, 0x14, 0x08}) do
+    if s > 0 and not seen[s] then sizes[#sizes+1] = s seen[s] = true end
+  end
+  local starts = {A}
+  for _, off in ipairs({0, 0x10, 0x08, 0x18, 0x20}) do
+    local p = readPointer(A + off)
+    if p and p ~= 0 then starts[#starts+1] = p end
+  end
+  for _, size in ipairs(sizes) do
+    for _, s in ipairs(starts) do
+      local chunk = readPointer(s)
+      if chunk and chunk ~= 0 and countObjects(chunk, size) >= 100 then
+        return {chunked = true, start = s, size = size}
+      end
+      if countObjects(s, size) >= 100 then
+        return {chunked = false, start = s, size = size}
+      end
+    end
+  end
+end
+
+local function scanUnreal(extra, profile)
+  local U = UEngine
+  local names, P = U.IndexToName, U.FProperty
+  status('Reading the Unreal object list...')
+  local tbl = findObjectTable()
+  if not tbl then
+    print(string.format('My Resources: object list not understood. ObjectArray=%X size=%s type=%s',
+      U.ObjectArray, tostring(U.ObjectArrayEntryStructSize), tostring(U.ObjectArrayListType)))
+    status('Could not read the Unreal object list - see the Lua Engine window.')
+    return
+  end
+
+  local propCache, structCache, classCache = {}, {}, {}
+  local inLists, listCount = {}, 0
+
+  local function prop(p)
+    local info = propCache[p]
+    if info ~= nil then return info end
+    info = false
+    local ni = readInteger(p + P.Name)
+    local name = ni and names[ni]
+    local c = readPointer(p + P.Class)
+    local ti = c and c ~= 0 and readInteger(c + U.FFieldClass.Name)
+    local ptype = ti and names[ti]
+    local off = readInteger(p + P.Offset)
+    if name and ptype and off and ptype:sub(-8) == 'Property' then
+      local mt = UE_TYPES[ptype]
+      if ptype == 'FloatProperty' and P.Size and readInteger(p + P.Size) == 8 then mt = 0x0d end
+      info = {name = (name:gsub('_%d+_%x+$', '')), ptype = ptype, mt = mt,
+        offset = off, address = p, next = readPointer(p + P.PropertyLinkNext)}
+    end
+    propCache[p] = info
+    return info
+  end
+
+  -- All properties of a class or struct, including inherited ones
+  local function propsOf(class)
+    local seen, list, c, depth = {}, {}, class, 0
+    while c and c ~= 0 and depth < 40 do
+      for _, link in ipairs({U.UClass.PropertyLink, U.UClass.PropertyLinkAlt}) do
+        local p = readPointer(c + link)
+        while p and p ~= 0 and not seen[p] and #list < 5000 do
+          seen[p] = true
+          local info = prop(p)
+          if not info then break end
+          list[#list+1] = info
+          p = info.next
+        end
+      end
+      c = readPointer(c + U.UClass.SuperStruct)
+      depth = depth + 1
+    end
+    return list
+  end
+
+  -- Number fields, also looking inside structs
+  local function numbersOf(class, depth)
+    if structCache[class] then return structCache[class] end
+    local out = {}
+    for _, i in ipairs(propsOf(class)) do
+      if i.mt then
+        out[#out+1] = {path = i.name, offset = i.offset, mt = i.mt}
+      elseif UE_LISTS[i.ptype] then
+        out[#out+1] = {path = i.name, offset = i.offset, list = i.ptype}
+      elseif i.ptype == 'StructProperty' and P.ObjectClassType and depth < 3 then
+        local st = readPointer(i.address + P.ObjectClassType)
+        if st and st ~= 0 and UObject_getName(st) then
+          for _, s in ipairs(numbersOf(st, depth + 1)) do
+            out[#out+1] = {path = i.name .. '.' .. s.path, offset = i.offset + s.offset,
+              mt = s.mt, list = s.list}
+          end
+        end
+      end
+    end
+    if depth > 0 then structCache[class] = out end
+    return out
+  end
+
+  local function classInfo(class)
+    local info = classCache[class]
+    if info ~= nil then return info end
+    info = false
+    local cname = UObject_getName(class)
+    if cname then
+      local hits = {}
+      for _, f in ipairs(numbersOf(class, 0)) do
+        local s
+        if profile then s = profile[keyOf('', cname, f.path)] and 50 or nil
+        else s = scoreField(cname, f.path, extra, UE_NOISE) end
+        if s and f.mt then
+          hits[#hits+1] = {f = f, score = s}
+        elseif s and s >= 10 and not profile then
+          local k = cname .. ' -> ' .. f.path .. ' (' .. f.list .. ')'
+          if not inLists[k] then inLists[k] = true listCount = listCount + 1 end
+        end
+      end
+      if #hits > 0 then info = {name = cname, hits = hits, used = 0} end
+    end
+    classCache[class] = info
+    return info
+  end
+
+  local out, objects, matched = {}, 0, 0
+  local classOff, nameOff = U.UObject.Class, U.UObject.Name
+
+  local function visit(obj)
+    local class = readPointer(obj + classOff)
+    if not class or class == 0 then return end
+    local info = classInfo(class)
+    if not info or info.used >= UE_MAX_INSTANCES then return end
+    local oname = UObject_getName(obj)
+    if not oname or oname:sub(1, 9) == 'Default__' then return end
+    if info.used == 0 then matched = matched + 1 end
+    info.used = info.used + 1
+    for _, h in ipairs(info.hits) do
+      local r = {class = info.name, ns = '', field = h.f.path, mt = h.f.mt,
+        address = obj + h.f.offset, obj = obj, header = readPointer(obj),
+        nameAt = obj + nameOff, nameId = readQword(obj + nameOff),
+        note = ' (' .. oname .. ')', score = h.score}
+      local v = TYPES[r.mt][2](r.address)
+      if v and v == v and math.abs(v) < 1e15 then out[#out+1] = r end
+    end
+  end
+
+  -- Returns false when the end of the list is reached
+  local function walk(first, count)
+    local empty = 0
+    for i = 0, count - 1 do
+      if stopScan or #out >= 20000 then return false end
+      if i % 2000 == 0 then
+        status(string.format('Checking objects: %d (found %d values)', objects, #out))
+      end
+      local o = readPointer(first + i * tbl.size)
+      if o == nil then return false end
+      if o == 0 then
+        empty = empty + 1
+        if empty > 20000 then return false end
+      else
+        empty = 0
+        objects = objects + 1
+        pcall(visit, o)
+      end
+    end
+    return true
+  end
+
+  if tbl.chunked then
+    for c = 0, 99 do
+      local chunk = readPointer(tbl.start + c * 8)
+      if not chunk or chunk == 0 or not walk(chunk, UE_CHUNK) then break end
+    end
+  else
+    walk(tbl.start, 2000000)
+  end
+
+  rows = finish(out)
+  rebuild()
+  if listCount > 0 then
+    print('My Resources: matching names stored in lists (not readable yet):')
+    local n = 0
+    for k in pairs(inLists) do
+      n = n + 1
+      if n > 60 then print('  ...') break end
+      print('  ' .. k)
+    end
+  end
+  status(string.format('Unreal: %d values shown, %d found in %d classes. %d objects checked.%s',
+    #rows, #out, matched, objects, stopScan and ' Stopped early.' or ''))
+end
+
+---------------------------------------------------------------- ACTIONS
 
 local function scan(profile)
   if scanning then return end
   if (getOpenedProcessID() or 0) == 0 then
     showMessage('Open your game in Cheat Engine first.') return
   end
-  local ac = antiCheatFound()
-  if ac then
-    showMessage('Anti-cheat found (' .. ac .. '). This tool is for offline games only.') return
+  local hasUnity = false
+  for _, m in ipairs(enumModules() or {}) do
+    local n = (m.Name or ''):lower()
+    if UNITY_MODULES[n] then hasUnity = true end
+    for _, a in ipairs(ANTICHEAT) do
+      if n:find(a, 1, true) then
+        showMessage('Anti-cheat found (' .. m.Name .. '). This tool is for offline games only.') return
+      end
+    end
   end
   scanning, stopScan, rows = true, false, {}
   pid = getOpenedProcessID()
   rebuild()
   local ok, err = pcall(function()
-    status('Connecting to Unity...')
-    local base = LaunchMonoDataCollector()
-    if not base or base == 0 then
-      status('Could not connect. This may not be a Unity game.') return
-    end
     local extra = {}
     for w in ui.extra.Text:lower():gmatch('[^,%s]+') do extra[#extra+1] = w end
-    local cands = findCandidates(extra, profile)
-    local result, noStatic = resolve(cands)
-    rows = result
-    rebuild()
-    status(string.format('%s: %d values from %d matching classes. %d static values unreadable.%s',
-      monopipe and monopipe.IL2CPP and 'Unity IL2CPP' or 'Unity Mono',
-      #rows, #cands, noStatic, stopScan and ' Stopped early.' or ''))
+    if hasUnity then
+      scanUnity(extra, profile)
+    elseif unrealReady() then
+      scanUnreal(extra, profile)
+    elseif UEngine or (process or ''):lower():find('shipping', 1, true) then
+      status('Unreal game: Cheat Engine is still reading it. Wait a minute, then scan again.')
+    else
+      status('Not a Unity or Unreal game that this version can read.')
+    end
   end)
   scanning = false
   if not ok then
@@ -303,7 +560,7 @@ local function keepMatches()
   local keep = {}
   for _, r in ipairs(rows) do
     local v = readRow(r)
-    if v and (v == n or (TYPES[r.mt][4] and math.abs(v - n) < 1)) then keep[#keep+1] = r end
+    if v and matches(r, v, n) then keep[#keep+1] = r end
   end
   if #keep == 0 then showMessage('No row has that number. List not changed.') return end
   rows = keep
@@ -358,11 +615,13 @@ local function onTimer()
   end
 end
 
+---------------------------------------------------------------- WINDOW
+
 local function buildWindow()
   local d = getScreenDPI() / 96
   local function px(n) return math.floor(n * d) end
   local form = createForm(false)
-  form.Caption = 'My Resources v0.1'
+  form.Caption = 'My Resources v0.2'
   form.Width, form.Height = px(800), px(500)
   pcall(function() form.BorderStyle = 'bsSizeable' end)
   pcall(function() form.Position = 'poScreenCenter' end)
@@ -404,7 +663,7 @@ local function buildWindow()
   bottom.Align, bottom.Height, bottom.Caption = alBottom, px(26), ''
   ui.status = createLabel(bottom)
   ui.status.Left, ui.status.Top = px(8), px(5)
-  ui.status.Caption = 'Open your game, load a save, then click Scan game.'
+  ui.status.Caption = 'Open your game, load a save, type a number the game shows, then click Scan game.'
 
   local lv = createListView(form)
   lv.Align = alClient

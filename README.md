@@ -1,19 +1,45 @@
-<p align="center">
-    <a href="https://github.com/cheat-engine/cheat-engine/raw/master/Cheat%20Engine/images">
-        <img src="https://github.com/cheat-engine/cheat-engine/raw/master/Cheat%20Engine/images/celogo.png" />
-    </a>
-</p>
+<h1 align="center">Cheat Engine EX</h1>
 
-<h1 align="center">Cheat Engine</h1>
-
-Cheat Engine is a development environment focused on modding games and applications for personal use.
-
+An unofficial add-on for [Cheat Engine](https://github.com/cheat-engine/cheat-engine) that finds and changes game resources by name. It can also connect to Claude. For offline single-player games only.
 
 # Download
 
-  * **[Latest Version](https://github.com/cheat-engine/cheat-engine/releases/latest)**
+**[Download CheatEngineEX-Setup.exe](https://github.com/NinjaDrax/cheat-engine-ex/releases/latest/download/CheatEngineEX-Setup.exe)**
 
-[Older versions](https://github.com/cheat-engine/cheat-engine/releases)
+1. Install [Cheat Engine](https://www.cheatengine.org) 7.x, once per PC.
+2. Run the setup file above.
+3. Restart Cheat Engine and click **Resources** in the top menu.
+
+To update, download and run the setup again.
+
+# What's new in EX
+
+* **Resource panel:** type `wood 150`, scan, change the amount in game and scan again.
+* **Several resources at once:** up to 8 per request through Claude.
+* **Whole and decimal numbers:** both are checked automatically.
+* **Saved progress:** kept until the game is restarted.
+* **Claude connection:** 3 short tools (`find`, `list`, `set`), with a popup before Claude changes anything.
+
+# Connect to Claude (optional)
+
+Needs Python 3.10+ and Claude Desktop. Leave the Claude option ticked at the end of setup. Then open **Settings > Developer > Edit Config** in Claude Desktop and add:
+
+```json
+{
+  "mcpServers": {
+    "cheat-engine-ex": {
+      "command": "py",
+      "args": ["C:\\Program Files\\Cheat Engine EX\\server.py"]
+    }
+  }
+}
+```
+
+Fully quit and reopen Claude Desktop.
+
+# Original Cheat Engine information
+
+Cheat Engine is made by Dark Byte and its contributors. The links, donations and build steps below are for the original project.
 
 
 # Links
